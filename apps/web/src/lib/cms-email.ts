@@ -2,6 +2,7 @@ import "@tanstack/react-start/server-only";
 import { escapeHtml } from "@repo/core";
 import type { Comment, Post } from "@repo/core";
 import { env } from "cloudflare:workers";
+import { sendViaSequenzy } from "./sequenzy";
 
 type EmailMessageBuilder = {
   to: string | string[];
@@ -16,7 +17,7 @@ type SendEmailBinding = {
   send(message: EmailMessageBuilder): Promise<{ messageId: string }>;
 };
 
-type EmailProvider = "cloudflare" | "resend";
+type EmailProvider = "cloudflare" | "resend" | "sequenzy";
 
 export type EmailDeliveryStatus = {
   configured: boolean;
@@ -37,8 +38,12 @@ type EmailContext = {
 
 type EmailBindings = CloudflareBindings & {
   CMS_EMAIL?: SendEmailBinding;
+  EMAIL_PROVIDER?: string;
   RESEND_API_KEY?: string;
   RESEND_FROM_EMAIL?: string;
+  SEQUENZY_API_KEY?: string;
+  SEQUENZY_FROM_EMAIL?: string;
+  SEQUENZY_API_URL?: string;
   EMAIL_FROM?: string;
 };
 
@@ -46,6 +51,13 @@ export function getEmailDeliveryStatus(): EmailDeliveryStatus {
   const bindings = env as unknown as EmailBindings;
   const cloudflare = getCloudflareEmailConfig(bindings);
   const resend = getResendEmailConfig(bindings);
+  const sequenzy = getSequenzyEmailConfig(bindings);
+
+  if (bindings.EMAIL_PROVIDER?.toLowerCase() === "sequenzy") {
+    return sequenzy.configured
+      ? { configured: true, provider: "sequenzy", missing: [] }
+      : { configured: false, provider: null, missing: sequenzy.missing };
+  }
 
   if (cloudflare.configured) {
     return { configured: true, provider: "cloudflare", missing: [] };
@@ -53,6 +65,10 @@ export function getEmailDeliveryStatus(): EmailDeliveryStatus {
 
   if (resend.configured) {
     return { configured: true, provider: "resend", missing: [] };
+  }
+
+  if (sequenzy.configured) {
+    return { configured: true, provider: "sequenzy", missing: [] };
   }
 
   return {
@@ -68,6 +84,22 @@ export async function sendCmsEmail(input: EmailContext): Promise<EmailResult> {
 
   if (!to) {
     return { sent: false, reason: "not_configured" };
+  }
+
+  const sequenzy = getSequenzyEmailConfig(bindings);
+  if (bindings.EMAIL_PROVIDER?.toLowerCase() === "sequenzy") {
+    if (!sequenzy.configured) {
+      return { sent: false, reason: "not_configured" };
+    }
+    return sendSequenzyEmail({
+      apiKey: sequenzy.apiKey,
+      apiUrl: sequenzy.apiUrl,
+      from: sequenzy.from,
+      html: input.html,
+      subject: input.subject,
+      text: input.text,
+      to,
+    });
   }
 
   const cloudflare = getCloudflareEmailConfig(bindings);
@@ -96,7 +128,23 @@ export async function sendCmsEmail(input: EmailContext): Promise<EmailResult> {
     });
   }
 
-  if (bindings.CMS_EMAIL_SENDING_ENABLED !== "true" && !bindings.RESEND_API_KEY?.trim()) {
+  if (sequenzy.configured) {
+    return sendSequenzyEmail({
+      apiKey: sequenzy.apiKey,
+      apiUrl: sequenzy.apiUrl,
+      from: sequenzy.from,
+      html: input.html,
+      subject: input.subject,
+      text: input.text,
+      to,
+    });
+  }
+
+  if (
+    bindings.CMS_EMAIL_SENDING_ENABLED !== "true" &&
+    !bindings.RESEND_API_KEY?.trim() &&
+    !bindings.SEQUENZY_API_KEY?.trim()
+  ) {
     return { sent: false, reason: "disabled" };
   }
 
@@ -218,6 +266,61 @@ function getResendEmailConfig(bindings: EmailBindings) {
     from: from ?? "",
     missing,
   };
+}
+
+function getSequenzyEmailConfig(bindings: EmailBindings) {
+  const missing: string[] = [];
+  const apiKey = bindings.SEQUENZY_API_KEY?.trim();
+  const from =
+    bindings.SEQUENZY_FROM_EMAIL?.trim() ||
+    bindings.CMS_EMAIL_FROM?.trim() ||
+    bindings.EMAIL_FROM?.trim();
+
+  if (!apiKey) {
+    missing.push("SEQUENZY_API_KEY");
+  }
+
+  if (!from) {
+    missing.push("SEQUENZY_FROM_EMAIL");
+  }
+
+  return {
+    apiKey: apiKey ?? "",
+    apiUrl: bindings.SEQUENZY_API_URL?.trim(),
+    configured: missing.length === 0,
+    from: from ?? "",
+    missing,
+  };
+}
+
+async function sendSequenzyEmail(input: {
+  apiKey: string;
+  apiUrl?: string;
+  from: string;
+  to: string;
+  subject: string;
+  text: string;
+  html?: string;
+}): Promise<EmailResult> {
+  try {
+    const result = await sendViaSequenzy(
+      {
+        from: input.from,
+        to: input.to,
+        subject: input.subject,
+        text: input.text,
+        html: input.html,
+      },
+      { apiKey: input.apiKey, apiUrl: input.apiUrl },
+    );
+    return { sent: true, messageId: result.emailSendId ?? "" };
+  } catch (error) {
+    return {
+      sent: false,
+      reason: "failed",
+      error: error instanceof Error ? error.message : "Email send failed",
+    };
+  }
 }
 
 export async function notifyCommentCreated(input: {

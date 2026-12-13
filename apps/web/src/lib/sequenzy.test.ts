@@ -1,0 +1,77 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, it } from "vitest";
+import { sendViaSequenzy } from "./sequenzy";
+
+describe("sendViaSequenzy", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it("posts transactional HTML payload to Sequenzy API", async () => {
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(input);
+      capturedInit = init;
+      return new Response(JSON.stringify({ success: true, emailSendId: "send_123" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const result = await sendViaSequenzy(
+      {
+        from: "noreply@example.com",
+        to: "user@example.com",
+        subject: "New comment",
+        text: "Hello",
+        html: "<p>Hello</p>",
+      },
+      { apiKey: "sq_test_key" },
+    );
+
+    assert.equal(result.emailSendId, "send_123");
+    assert.equal(capturedUrl, "https://api.sequenzy.com/api/v1/transactional/send");
+    assert.equal(capturedInit?.method, "POST");
+    assert.equal(
+      (capturedInit?.headers as Record<string, string>).authorization,
+      "Bearer sq_test_key",
+    );
+    assert.deepEqual(JSON.parse(String(capturedInit?.body)), {
+      from: "noreply@example.com",
+      to: "user@example.com",
+      subject: "New comment",
+      body: "<p>Hello</p>",
+    });
+  });
+
+  it("throws on API failure without leaking key", async () => {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ success: false, error: "Invalid key" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        sendViaSequenzy(
+          {
+            from: "noreply@example.com",
+            to: "user@example.com",
+            subject: "Fail",
+            text: "Plain <text>",
+          },
+          { apiKey: "sq_secret_token" },
+        ),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /401/);
+        assert.ok(!msg.includes("sq_secret_token"));
+        return true;
+      },
+    );
+  });
+});
